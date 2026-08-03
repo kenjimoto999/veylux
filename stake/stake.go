@@ -5,14 +5,20 @@
 // network at any meaningful trust level, its operator must lock up real
 // capital. Bad, provably-fraudulent behavior gets that capital slashed.
 //
-// This does not stop a well-funded attacker from staking many times — but
-// it makes the cost of N fake identities scale linearly (or worse) with N,
-// instead of staying at zero. Combined with the clustering defense in the
-// graph package, this becomes expensive fast.
+// This does not stop a well-funded attacker from staking many times. For
+// TIER purposes (TierForBond below), splitting capital across many
+// identities is already unattractive since each identity's tier depends
+// only on its OWN stake, not a shared pool. For SEED-TRUST purposes
+// specifically (see Seeds/SeedWeight below), splitting used to be exactly
+// as effective as staking honestly under a linear model — a real gap,
+// identified via external review, that convex seed weighting now closes.
+// See SeedWeight's doc comment for the details and the honest tradeoff it
+// introduces.
 package stake
 
 import (
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -34,7 +40,7 @@ const MinimumBond uint64 = 10_000_000 // e.g. 10 USDC at 6 decimals
 type Bond struct {
 	Agent     identity.AgentID
 	Amount    uint64
-	Sponsor   identity.AgentID // optional: who veyluxed for / co-staked this agent
+	Sponsor   identity.AgentID // optional: who vouched for / co-staked this agent
 	CreatedAt time.Time
 	Slashed   uint64 // cumulative amount slashed from this bond
 }
@@ -141,7 +147,7 @@ func (l *Ledger) EffectiveStake(agent identity.AgentID) (uint64, Tier, error) {
 	return net, TierForBond(net), nil
 }
 
-// Sponsor returns who (if anyone) veyluxed for this agent's bond.
+// Sponsor returns who (if anyone) vouched for this agent's bond.
 func (l *Ledger) Sponsor(agent identity.AgentID) (identity.AgentID, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -152,13 +158,80 @@ func (l *Ledger) Sponsor(agent identity.AgentID) (identity.AgentID, bool) {
 	return b.Sponsor, b.Sponsor != ""
 }
 
+// SeedConvexityExponent controls how raw stake converts into seed-trust
+// weight for graph propagation (see graph.PropagateTrust). This is NOT 1.0
+// (linear) on purpose — see the SeedWeight doc comment below for why.
+const SeedConvexityExponent = 1.5
+
+// SeedWeight converts a raw stake amount into seed-trust weight using a
+// convex (superlinear) transform: weight = stake^1.5 rather than
+// weight = stake.
+//
+// WHY THIS MATTERS — this closes a real vulnerability identified via
+// external review (see SECURITY_REVIEW.md, "seed dilution"): under linear
+// weighting, an attacker splitting capital C across N fake identities
+// (each staking C/N) contributes EXACTLY the same total seed weight as
+// one honest identity staking C — splitting is free. Concretely, with
+// linear weighting: N * (C/N) = C, regardless of N.
+//
+// Under convex weighting, splitting strictly reduces total contributed
+// weight: N * (C/N)^1.5 = C^1.5 / sqrt(N), which shrinks as N grows. An
+// attacker who splits $1,000 of capital across 100 fake identities keeps
+// only ~10% of the seed influence they'd get by staking the same $1,000
+// as one identity. This directly disincentivizes using many cheap
+// identities to dilute or pollute the propagation seed set.
+//
+// THE TRADEOFF, STATED HONESTLY: convex weighting also amplifies the
+// influence of large, legitimate stakers relative to many small ones —
+// it trades Sybil-splitting resistance for increased whale/centralization
+// risk in who seeds trust for the network. 1.5 is a starting point, not a
+// value derived from a formal security proof; a real deployment should
+// treat this exponent as a tunable parameter to study, not a fixed
+// constant to trust blindly.
+func SeedWeight(stakeAmount uint64) float64 {
+	if stakeAmount == 0 {
+		return 0
+	}
+	return math.Pow(float64(stakeAmount), SeedConvexityExponent)
+}
+
+// TotalStaked returns the sum of all agents' effective (post-slashing)
+// stake currently in the ledger. Used as one input to the epoch-jitter
+// seed for tier-ceiling randomization (see reputation.tierCeilingForEpoch)
+// — deriving unpredictability partly from aggregate network state that
+// isn't fully known in advance to an outside attacker, though a large
+// enough attacker contributing to that aggregate could partially
+// influence it. See that function's doc comment for the full honest
+// caveat on what this does and doesn't guarantee.
+func (l *Ledger) TotalStaked() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	var total uint64
+	for _, b := range l.bonds {
+		total += b.Amount - b.Slashed
+	}
+	return total
+}
+// by reputation.Engine.ExportSignals to produce the standardized signal
+// export format (see SIGNAL_FORMAT.md) — deliberately a plain copy, not a
+// live reference, so callers can't mutate ledger state through it.
+func (l *Ledger) AllBonds() []Bond {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]Bond, 0, len(l.bonds))
+	for _, b := range l.bonds {
+		out = append(out, *b)
+	}
+	return out
+}
+
 // Seeds returns every bonded agent's effective (post-slashing) stake,
-// keyed by agent ID. This is used as the seed set for graph-based trust
+// converted to seed-trust WEIGHT (via SeedWeight, not raw stake) and keyed
+// by agent ID. This is used as the seed set for graph-based trust
 // propagation (see graph.PropagateTrust): only agents who have put real
-// capital at risk are eligible to seed trust for others, because seed
-// trust must itself be costly to fake — an attacker who could cheaply
-// mint seed-worthy agents would defeat the propagation defense at its
-// root, not just work around it.
+// capital at risk are eligible to seed trust for others, and the convex
+// conversion specifically resists the seed-splitting attack described in
+// SeedWeight's doc comment above.
 func (l *Ledger) Seeds() map[identity.AgentID]float64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -166,7 +239,7 @@ func (l *Ledger) Seeds() map[identity.AgentID]float64 {
 	for id, b := range l.bonds {
 		net := b.Amount - b.Slashed
 		if net > 0 {
-			out[id] = float64(net)
+			out[id] = SeedWeight(net)
 		}
 	}
 	return out

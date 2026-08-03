@@ -7,6 +7,7 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -69,6 +70,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/stake", s.handleDeposit)
 	s.mux.HandleFunc("POST /v1/event", s.requireSettlementAuth(s.handleRecordEvent))
 	s.mux.HandleFunc("GET /v1/score/{agent}", s.handleScore)
+	s.mux.HandleFunc("GET /v1/export", s.handleExportSignals)
 	s.mux.HandleFunc("GET /v1/healthz", s.handleHealth)
 }
 
@@ -169,6 +171,11 @@ type eventReq struct {
 // the escrow contract that confirms a payment settled, or a dispute
 // resolver that confirms a deliverable was accepted) — never directly by
 // the agents being scored, or this becomes trivially gameable.
+//
+// Uses RecordEventChecked (not the plain RecordEvent), which enforces a
+// stake-tiered write-time rate limit — see reputation.go's
+// EventsPerDayForTier doc comment for why this exists and what it does
+// and doesn't solve.
 func (s *Server) handleRecordEvent(w http.ResponseWriter, r *http.Request) {
 	var req eventReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -185,8 +192,25 @@ func (s *Server) handleRecordEvent(w http.ResponseWriter, r *http.Request) {
 		Timestamp:    time.Now().UTC(),
 		Positive:     req.Positive,
 	}
-	s.engine.RecordEvent(identity.AgentID(req.Agent), ev)
+	if err := s.engine.RecordEventChecked(identity.AgentID(req.Agent), ev); err != nil {
+		if errors.Is(err, reputation.ErrRateLimited) {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to record event")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
+}
+
+// GET /v1/export — returns the standardized raw-signal export (stake
+// commitments + verified events, no scoring applied). See
+// SIGNAL_FORMAT.md. Added in response to external review recommending
+// that the DATA FORMAT, not the scoring algorithm, is what's worth
+// standardizing — this lets other tools compute their own scores from the
+// same underlying signals.
+func (s *Server) handleExportSignals(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.engine.ExportSignals())
 }
 
 // GET /v1/score/{agent} — the core product: any agent can look up any
