@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"veylux"
+	"veylux/attestation"
 	"veylux/graph"
 	"veylux/identity"
 	"veylux/reputation"
@@ -21,10 +22,11 @@ import (
 )
 
 type Server struct {
-	stakes *stake.Ledger
-	trust  *graph.TrustGraph
-	engine *reputation.Engine
-	mux    *http.ServeMux
+	stakes       *stake.Ledger
+	trust        *graph.TrustGraph
+	engine       *reputation.Engine
+	attestations *attestation.Store
+	mux          *http.ServeMux
 
 	// settlementToken, if set, is required (as a Bearer token) on
 	// /v1/event. This closes the gap flagged in SECURITY_REVIEW.md: the
@@ -53,6 +55,7 @@ func NewServer() *Server {
 		stakes:          stakes,
 		trust:           trust,
 		engine:          engine,
+		attestations:    attestation.NewStore(),
 		mux:             http.NewServeMux(),
 		settlementToken: os.Getenv("VEYLUX_SETTLEMENT_TOKEN"),
 	}
@@ -70,6 +73,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/stake", s.handleDeposit)
 	s.mux.HandleFunc("POST /v1/event", s.requireSettlementAuth(s.handleRecordEvent))
 	s.mux.HandleFunc("GET /v1/score/{agent}", s.handleScore)
+	s.mux.HandleFunc("POST /v1/attestation", s.handleSubmitAttestation)
 	s.mux.HandleFunc("GET /v1/export", s.handleExportSignals)
 	s.mux.HandleFunc("GET /v1/healthz", s.handleHealth)
 }
@@ -203,14 +207,42 @@ func (s *Server) handleRecordEvent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
 }
 
+// POST /v1/attestation — accepts a third-party attestation envelope
+// (e.g. proof-of-personhood, a per-action approval receipt) about an
+// agent. See the attestation package's doc comment for the full rationale.
+//
+// DELIBERATELY UNAUTHENTICATED, and that is safe here specifically
+// because Veylux never acts on attestations: a forged or spurious
+// submission cannot change any agent's score, tier, or suspicion value,
+// because no scoring code path reads this data at all. Verifying the
+// payload's cryptography is the CONSUMER's job, against whatever scheme
+// the envelope names. Veylux carrying an attestation is not a claim that
+// it is genuine — only that someone submitted it.
+func (s *Server) handleSubmitAttestation(w http.ResponseWriter, r *http.Request) {
+	var env attestation.Envelope
+	if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := s.attestations.Submit(env); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"status": "stored",
+		"note": "Veylux does not validate, endorse, or act on attestation payloads — " +
+			"consumers must verify these independently. See SIGNAL_FORMAT.md.",
+	})
+}
+
 // GET /v1/export — returns the standardized raw-signal export (stake
-// commitments + verified events, no scoring applied). See
-// SIGNAL_FORMAT.md. Added in response to external review recommending
-// that the DATA FORMAT, not the scoring algorithm, is what's worth
-// standardizing — this lets other tools compute their own scores from the
-// same underlying signals.
+// commitments + verified events + submitted attestations, no scoring
+// applied). See SIGNAL_FORMAT.md. Added in response to external review
+// recommending that the DATA FORMAT, not the scoring algorithm, is what's
+// worth standardizing — this lets other tools compute their own scores
+// from the same underlying signals.
 func (s *Server) handleExportSignals(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.ExportSignals())
+	writeJSON(w, http.StatusOK, s.engine.ExportSignals(s.attestations))
 }
 
 // GET /v1/score/{agent} — the core product: any agent can look up any

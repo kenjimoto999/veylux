@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"veylux/attestation"
 	"veylux/graph"
 	"veylux/identity"
 	"veylux/stake"
@@ -511,21 +512,38 @@ type SignalExport struct {
 	GeneratedAt      time.Time             `json:"generated_at"`
 	StakeCommitments []StakeCommitment     `json:"stake_commitments"`
 	VerifiedEvents   []VerifiedEventRecord `json:"verified_events"`
+
+	// Attestations carries third-party attestation envelopes (e.g.
+	// proof-of-personhood, per-action approval receipts) submitted about
+	// agents. VEYLUX NEVER READS THE PAYLOADS and never uses these in
+	// scoring — see the attestation package's doc comment for why this is
+	// a deliberate design choice rather than an unfinished feature.
+	// Consumers who wish to use these must independently decide which
+	// schemes and issuers they trust, and parse the payloads themselves.
+	Attestations []attestation.Envelope `json:"attestations"`
 }
 
 // SignalFormatVersion follows independent semantic versioning from
 // ProtocolVersion (see version.go) — the export FORMAT can stay stable
 // across scoring-algorithm changes, which is the whole point of
 // separating them.
-const SignalFormatVersion = "1.0.0"
+const SignalFormatVersion = "1.1.0"
 
 // ExportSignals produces the full standardized signal export: every
-// staked agent's raw stake commitment, and every verified event across
-// the whole engine, with zero scoring applied. Intended for external
-// tools (a different scorer, an auditor, a dashboard) to consume the same
-// underlying data this engine uses internally, without depending on
-// Veylux's specific algorithm.
-func (e *Engine) ExportSignals() SignalExport {
+// staked agent's raw stake commitment, every verified event across the
+// whole engine, and any submitted attestations — with zero scoring
+// applied. Intended for external tools (a different scorer, an auditor, a
+// dashboard) to consume the same underlying data this engine uses
+// internally, without depending on Veylux's specific algorithm.
+//
+// NOTE ON THE attestations PARAMETER: the attestation store is passed in
+// here rather than held as a field on Engine, deliberately. Because the
+// Engine never holds a reference to it, no scoring code path in this
+// package CAN read attestations even by accident — the "Veylux never acts
+// on attestations" guarantee is enforced by structure, not just by
+// discipline. Pass nil if you have no attestation store; the export
+// simply omits them.
+func (e *Engine) ExportSignals(attestations *attestation.Store) SignalExport {
 	bonds := e.stakes.AllBonds()
 	commitments := make([]StakeCommitment, 0, len(bonds))
 	for _, b := range bonds {
@@ -554,11 +572,17 @@ func (e *Engine) ExportSignals() SignalExport {
 	}
 	e.mu.RUnlock()
 
+	var envelopes []attestation.Envelope
+	if attestations != nil {
+		envelopes = attestations.All()
+	}
+
 	return SignalExport{
 		FormatVersion:    SignalFormatVersion,
 		GeneratedAt:      time.Now().UTC(),
 		StakeCommitments: commitments,
 		VerifiedEvents:   events,
+		Attestations:     envelopes,
 	}
 }
 
